@@ -1,5 +1,6 @@
 use ed25519_dalek::{Signer, SigningKey};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use std::env;
 use std::process::{Command, ExitCode};
 
@@ -67,7 +68,10 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             for idx in 1..=2 {
-                let signing_key = SigningKey::generate(&mut OsRng);
+                let mut raw_seed = [0u8; 32];
+                OsRng.fill_bytes(&mut raw_seed);
+                let signing_key = SigningKey::from_bytes(&raw_seed);
+                for b in &mut raw_seed { unsafe { std::ptr::write_volatile(b, 0) }; }
                 let mut seed_bytes = signing_key.to_bytes();
                 let mut seed_hex = hex::encode(seed_bytes);
                 for b in &mut seed_bytes {

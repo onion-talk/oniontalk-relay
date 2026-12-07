@@ -1655,6 +1655,102 @@ async fn handle_send_message(
     )
 }
 
+#[derive(Debug, Clone)]
+enum TimestampWire {
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Str(String),
+}
+
+impl<'de> serde::Deserialize<'de> for TimestampWire {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct TimestampWireVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for TimestampWireVisitor {
+            type Value = TimestampWire;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an integer, float, or numeric string timestamp")
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(TimestampWire::Int(v))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(TimestampWire::Uint(v))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(TimestampWire::Float(v))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(TimestampWire::Str(v.to_string()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(TimestampWire::Str(v))
+            }
+        }
+
+        deserializer.deserialize_any(TimestampWireVisitor)
+    }
+}
+
+fn parse_safe_timestamp_wire_ms(raw_val: Option<&TimestampWire>) -> Option<i64> {
+    let now_ms = now_epoch_ms();
+    let Some(val) = raw_val else {
+        return Some(now_ms);
+    };
+    let ts = match val {
+        TimestampWire::Int(i) => *i,
+        TimestampWire::Uint(u) => *u as i64,
+        TimestampWire::Float(f) => {
+            if !f.is_finite() {
+                return None;
+            }
+            *f as i64
+        }
+        TimestampWire::Str(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Some(now_ms);
+            }
+            trimmed.parse::<i64>().ok()?
+        }
+    };
+
+    if ts < (now_ms - MESSAGE_TTL_MS) || ts > (now_ms + AUTH_WINDOW_MS) {
+        return None;
+    }
+    Some(ts)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SyncMessagePayload {
+    #[serde(default)]
+    recipient: Option<String>,
+    #[serde(default)]
+    sender: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    payload: Option<String>,
+    #[serde(default)]
+    ack_lock: Option<String>,
+    #[serde(default)]
+    timestamp: Option<TimestampWire>,
+    #[serde(default)]
+    v3_sig: Option<String>,
+    #[serde(default)]
+    _voice: Option<bool>,
+}
+
 async fn handle_sync_message(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -1665,7 +1761,7 @@ async fn handle_sync_message(
     let peer_res = state
         .verify_peer_request(&method, &uri, &headers, &raw_body, true)
         .await;
-    let Ok(data) = serde_json::from_slice::<Value>(&raw_body) else {
+    let Ok(data) = serde_json::from_slice::<SyncMessagePayload>(&raw_body) else {
         if let Err(err_msg) = peer_res {
             state.inc_unauthenticated();
             return (StatusCode::UNAUTHORIZED, Json(json!({"error": err_msg})));
@@ -1677,34 +1773,29 @@ async fn handle_sync_message(
     };
 
     let recipient = data
-        .get("recipient")
-        .and_then(|v| v.as_str())
+        .recipient
+        .as_deref()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
     let sender = data
-        .get("sender")
-        .and_then(|v| v.as_str())
+        .sender
+        .as_deref()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
     let msg_id: String = data
-        .get("id")
-        .and_then(|v| v.as_str())
+        .id
+        .as_deref()
         .unwrap_or("")
         .trim()
         .chars()
         .take(64)
         .collect();
-    let payload = data
-        .get("payload")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let payload = data.payload.as_deref().unwrap_or("").trim().to_string();
     let ack_lock = data
-        .get("ack_lock")
-        .and_then(|v| v.as_str())
+        .ack_lock
+        .as_deref()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
@@ -1736,7 +1827,7 @@ async fn handle_sync_message(
         );
     }
 
-    let Some(safe_ts) = parse_safe_timestamp_ms(data.get("timestamp")) else {
+    let Some(safe_ts) = parse_safe_timestamp_wire_ms(data.timestamp.as_ref()) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "Invalid or out-of-range timestamp"})),
@@ -1744,8 +1835,8 @@ async fn handle_sync_message(
     };
 
     let detached_v3_sig = data
-        .get("v3_sig")
-        .and_then(|v| v.as_str())
+        .v3_sig
+        .as_deref()
         .or_else(|| headers.get("x-oniontalk-v3-sig").and_then(|v| v.to_str().ok()))
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
@@ -1791,11 +1882,7 @@ async fn handle_sync_message(
         }
     }
 
-    let is_voice_sync = data
-        .get("_voice")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-        && payload.len() <= 20_480;
+    let is_voice_sync = data._voice.unwrap_or(false) && payload.len() <= 20_480;
 
     let stored_msg = StoredMessage {
         id: msg_id.clone(),
@@ -2599,6 +2686,16 @@ async fn handle_ack_batch(
     )
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct AckSyncPayload {
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default, rename = "messageId")]
+    message_id: Option<String>,
+    #[serde(default)]
+    ack_token: Option<String>,
+}
+
 async fn handle_ack_sync(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -2609,25 +2706,24 @@ async fn handle_ack_sync(
     let peer_res = state
         .verify_peer_request(&method, &uri, &headers, &raw_body, true)
         .await;
-    let data = serde_json::from_slice::<Value>(&raw_body).unwrap_or_else(|_| json!({}));
+    let Ok(data) = serde_json::from_slice::<AckSyncPayload>(&raw_body) else {
+        if let Err(err_msg) = peer_res {
+            state.inc_unauthenticated();
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error": err_msg})));
+        }
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Invalid ack_sync payload"})),
+        );
+    };
     let user = data
-        .get("user")
-        .and_then(|v| v.as_str())
+        .user
+        .as_deref()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let msg_id = data
-        .get("messageId")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let ack_token = data
-        .get("ack_token")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let msg_id = data.message_id.as_deref().unwrap_or("").trim().to_string();
+    let ack_token = data.ack_token.as_deref().unwrap_or("").trim().to_string();
 
     if user.is_empty() || msg_id.is_empty() || ack_token.is_empty() {
         if let Err(err_msg) = peer_res {
@@ -3033,6 +3129,26 @@ async fn verify_and_register_peer(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct GeoUpdatePayload {
+    #[serde(default)]
+    node_onion: Option<String>,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    lat: Option<f64>,
+    #[serde(default)]
+    lon: Option<f64>,
+    #[serde(default)]
+    node_name: Option<String>,
+    #[serde(default)]
+    location: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+}
+
 async fn handle_update_peer_geo(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -3048,11 +3164,32 @@ async fn handle_update_peer_geo(
     let is_admin = !state.relay_admin_token.is_empty()
         && constant_time_eq(admin_hdr.as_bytes(), state.relay_admin_token.as_bytes());
 
-    let data = serde_json::from_slice::<Value>(&raw_body).unwrap_or_else(|_| json!({}));
+    let verified_peer_onion: Option<String> = if !is_admin {
+        match state
+            .verify_peer_request(&method, &uri, &headers, &raw_body, true)
+            .await
+        {
+            Ok((peer_onion, _)) => Some(peer_onion),
+            Err(err_msg) => {
+                state.inc_unauthenticated();
+                return (StatusCode::UNAUTHORIZED, Json(json!({"error": err_msg})));
+            }
+        }
+    } else {
+        None
+    };
+
+    let Ok(data) = serde_json::from_slice::<GeoUpdatePayload>(&raw_body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Invalid geo update JSON payload"})),
+        );
+    };
+
     let domain = data
-        .get("node_onion")
-        .or_else(|| data.get("domain"))
-        .and_then(|v| v.as_str())
+        .node_onion
+        .as_deref()
+        .or(data.domain.as_deref())
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
@@ -3063,30 +3200,18 @@ async fn handle_update_peer_geo(
         );
     }
 
-    if !is_admin {
-        let peer_res = state
-            .verify_peer_request(&method, &uri, &headers, &raw_body, true)
-            .await;
-        match peer_res {
-            Ok((peer_onion, _))
-                if peer_onion == domain
-                    && !static_node_geo_map().contains_key(domain.as_str()) => {}
-            Err(err_msg) => {
-                state.inc_unauthenticated();
-                return (StatusCode::UNAUTHORIZED, Json(json!({"error": err_msg})));
-            }
-            _ => {
-                state.inc_unauthenticated();
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"error": "Unauthorized geo metadata update"})),
-                );
-            }
+    if let Some(peer_onion) = verified_peer_onion {
+        if peer_onion != domain || static_node_geo_map().contains_key(domain.as_str()) {
+            state.inc_unauthenticated();
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "Unauthorized geo metadata update"})),
+            );
         }
     }
 
-    let lat = data.get("lat").and_then(|v| v.as_f64()).unwrap_or(47.3769);
-    let lon = data.get("lon").and_then(|v| v.as_f64()).unwrap_or(8.5417);
+    let lat = data.lat.unwrap_or(47.3769);
+    let lon = data.lon.unwrap_or(8.5417);
     if !lat.is_finite()
         || !lon.is_finite()
         || !(-90.0..=90.0).contains(&lat)
@@ -3100,23 +3225,23 @@ async fn handle_update_peer_geo(
 
     let short8: String = domain.chars().take(8).collect();
     let node_name = data
-        .get("node_name")
-        .and_then(|v| v.as_str())
+        .node_name
+        .as_deref()
         .map(|s| s.chars().take(80).collect())
         .unwrap_or_else(|| format!("🌐 Nó ({}...)", short8));
     let location = data
-        .get("location")
-        .and_then(|v| v.as_str())
+        .location
+        .as_deref()
         .map(|s| s.chars().take(80).collect())
         .unwrap_or_else(|| "Tor Hidden Service v3".to_string());
     let provider = data
-        .get("provider")
-        .and_then(|v| v.as_str())
+        .provider
+        .as_deref()
         .map(|s| s.chars().take(80).collect())
         .unwrap_or_else(|| "Federated P2P Node".to_string());
     let role = data
-        .get("role")
-        .and_then(|v| v.as_str())
+        .role
+        .as_deref()
         .map(|s| s.chars().take(64).collect())
         .unwrap_or_else(|| "🌐 Federated Mesh Peer".to_string());
 
@@ -3331,7 +3456,7 @@ fn build_public_health_payload(state: &AppState) -> Value {
     // required by federated peer discovery (main.rs:844, 3505) while omitting active client/inbox queue counts.
     json!({
         "status": "healthy",
-        "engine": "oniontalk-relay-rs/1.8.3 (Rust Native Tokio/Axum + DashMap Zero-GIL)",
+        "engine": "oniontalk-relay-rs/1.8.4 (Rust Native Tokio/Axum + DashMap Zero-GIL)",
         "zero_trust_mode": "X25519-ChaCha20-Poly1305 + Ed25519-ENVELOPE_V3 + ACK-Lock + Anti-Sybil + S/Kademlia-GossipSub-v1.2",
         "routing_engine": "S/Kademlia-XOR + GossipSub-v1.2-IHAVE-IDONTWANT + Blinded-Poller-Affinity + Isochronous-Voice-Stream",
         "storage_engine": "persistent-atomic-0600-dashmap-ttl24h",
@@ -3846,9 +3971,9 @@ async fn main() {
         latest_client_version_code: std::env::var("LATEST_CLIENT_VERSION_CODE")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(77),
+            .unwrap_or(78),
         latest_client_version_name: std::env::var("LATEST_CLIENT_VERSION_NAME")
-            .unwrap_or_else(|_| "1.8.3".to_string()),
+            .unwrap_or_else(|_| "1.8.4".to_string()),
         update_play_url: std::env::var("UPDATE_PLAY_URL").unwrap_or_else(|_| {
             "https://play.google.com/store/apps/details?id=org.oniontalk.messenger".to_string()
         }),
@@ -4058,8 +4183,8 @@ pub(crate) mod relay_security_tests {
             my_onion_domain: RwLock::new(Some("onion4zr3bsdeaelksemwokl5qmxd5o7jyblf46vc2mfl6cozgw77tqd.onion".to_string())),
             relay_admin_token: "test-admin-secret".to_string(),
             min_client_version_code: 56,
-            latest_client_version_code: 77,
-            latest_client_version_name: "1.8.3".to_string(),
+            latest_client_version_code: 78,
+            latest_client_version_name: "1.8.4".to_string(),
             update_play_url: "https://play.google.com".to_string(),
             update_apk_url: "https://oniontalk.co".to_string(),
             enforce_hard_update_cut: true,
@@ -4355,6 +4480,189 @@ pub(crate) mod relay_security_tests {
         );
 
         srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_rustsec_2026_0650_nested_raw_value_rejected_without_stack_overflow() {
+        use tower::ServiceExt;
+
+        fn build_osv_poc(layers: usize) -> String {
+            let mut nested = "1".to_string();
+            for _ in 0..layers {
+                let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                    .replace('\\', "\\u005c")
+                    .replace('"', "\\u0022");
+                nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+            }
+            nested
+        }
+
+        let poc_400 = build_osv_poc(400);
+        let poc_250 = build_osv_poc(250);
+
+        // 1. Direct serde_json 1.0.157+ rejection check on exact OSV PoC (layers = 400)
+        assert!(
+            serde_json::from_str::<Value>(&poc_400).is_err(),
+            "serde_json 1.0.157+ must reject nested RawValue PoC without stack overflow"
+        );
+
+        let dir = std::env::temp_dir().join(format!("ot_relay_0650_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(build_test_state(&dir));
+
+        // Router with 4 MiB body cap so the full 1.7 MiB OSV layers=400 PoC reaches all handlers & serde_json
+        let app_400 = Router::new()
+            .route("/api/v1/messages/send", post(handle_send_message))
+            .route("/api/v1/messages/sync", post(handle_sync_message))
+            .route("/api/v1/messages/ack_sync", post(handle_ack_sync))
+            .route("/api/v1/peers/geo", post(handle_update_peer_geo))
+            .route("/api/v1/founder/quote", post(founder::handle_founder_quote))
+            .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+            .with_state(state.clone());
+
+        let endpoints = [
+            "/api/v1/messages/send",
+            "/api/v1/messages/sync",
+            "/api/v1/messages/ack_sync",
+            "/api/v1/peers/geo",
+            "/api/v1/founder/quote",
+        ];
+
+        for ep in endpoints {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(ep)
+                .header("content-type", "application/json")
+                .body(Body::from(poc_400.clone()))
+                .unwrap();
+            let resp = app_400.clone().oneshot(req).await.unwrap();
+            assert!(
+                matches!(
+                    resp.status(),
+                    StatusCode::BAD_REQUEST
+                        | StatusCode::UNAUTHORIZED
+                        | StatusCode::UNPROCESSABLE_ENTITY
+                        | StatusCode::UPGRADE_REQUIRED
+                ),
+                "Endpoint {} returned unexpected status {} for OSV layers=400 PoC",
+                ep,
+                resp.status()
+            );
+        }
+
+        // Also test admin-authenticated /api/v1/peers/geo with typed GeoUpdatePayload -> 400 Bad Request
+        let req_geo_admin = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/peers/geo")
+            .header("content-type", "application/json")
+            .header("x-admin-token", "test-admin-secret")
+            .body(Body::from(poc_400.clone()))
+            .unwrap();
+        let resp_geo_admin = app_400.clone().oneshot(req_geo_admin).await.unwrap();
+        assert_eq!(
+            resp_geo_admin.status(),
+            StatusCode::BAD_REQUEST,
+            "Admin-authenticated /api/v1/peers/geo must reject PoC via typed GeoUpdatePayload with 400"
+        );
+
+        // 2. Router with exact production 768 KiB body cap + layers=250 (675 KiB < 768 KiB, 30,000 nesting depth)
+        let app_prod_cap = Router::new()
+            .route("/api/v1/messages/send", post(handle_send_message))
+            .route("/api/v1/messages/sync", post(handle_sync_message))
+            .route("/api/v1/messages/ack_sync", post(handle_ack_sync))
+            .route("/api/v1/peers/geo", post(handle_update_peer_geo))
+            .route("/api/v1/founder/quote", post(founder::handle_founder_quote))
+            .layer(DefaultBodyLimit::max(768 * 1024))
+            .with_state(state.clone());
+
+        for ep in endpoints {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(ep)
+                .header("content-type", "application/json")
+                .body(Body::from(poc_250.clone()))
+                .unwrap();
+            let resp = app_prod_cap.clone().oneshot(req).await.unwrap();
+            assert!(
+                matches!(
+                    resp.status(),
+                    StatusCode::BAD_REQUEST
+                        | StatusCode::UNAUTHORIZED
+                        | StatusCode::UNPROCESSABLE_ENTITY
+                        | StatusCode::UPGRADE_REQUIRED
+                ),
+                "Prod-capped endpoint {} returned unexpected status {} for layers=250 PoC",
+                ep,
+                resp.status()
+            );
+        }
+
+        // 3. Regression check: wire-envelope fallback on /api/v1/messages/sync and preimage fallback on /api/v1/messages/ack_sync remain intact
+        let alice_sk = SigningKey::from_bytes(&[0x33; 32]);
+        let bob_sk = SigningKey::from_bytes(&[0x44; 32]);
+        let home = "onion4zr3bsdeaelksemwokl5qmxd5o7jyblf46vc2mfl6cozgw77tqd.onion";
+        let alice_id = format!("@{}:{}", hex::encode(alice_sk.verifying_key().to_bytes()), home);
+        let bob_id = format!("@{}:{}", hex::encode(bob_sk.verifying_key().to_bytes()), home);
+        let ack_token = "d".repeat(64);
+        let ack_lock = hex::encode(Sha256::digest(ack_token.as_bytes()));
+        let eph_hex = "e".repeat(64);
+        let nonce_b64 = "AAAAAAAAAAAAAAAA";
+        let ct_b64 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let msg_id = "sync-typed-regression-001";
+        let ts_ms = now_epoch_ms();
+        let v2_t = format!("ENVELOPE_V2|{}|{}|{}|{}|{}", alice_id, bob_id, eph_hex, nonce_b64, ct_b64);
+        let v2_sig = hex::encode(alice_sk.sign(v2_t.as_bytes()).to_bytes());
+        let v2_payload = format!("__ENC_X25519_CHACHA20_V2__:{}:{}:{}:{}", eph_hex, nonce_b64, ct_b64, v2_sig);
+        let v3_t = format!(
+            "ENVELOPE_V3|{}|{}|{}|{}|{}|{}|{}|{}",
+            alice_id, bob_id, msg_id, ts_ms, ack_lock, eph_hex, nonce_b64, ct_b64
+        );
+        let v3_sig = hex::encode(alice_sk.sign(v3_t.as_bytes()).to_bytes());
+
+        let sync_body = serde_json::to_vec(&json!({
+            "id": msg_id,
+            "sender": alice_id,
+            "recipient": bob_id,
+            "payload": v2_payload,
+            "ack_lock": ack_lock,
+            "timestamp": ts_ms,
+            "v3_sig": v3_sig,
+            "_voice": false
+        }))
+        .unwrap();
+        let sync_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/messages/sync")
+            .header("content-type", "application/json")
+            .body(Body::from(sync_body))
+            .unwrap();
+        let sync_resp = app_prod_cap.clone().oneshot(sync_req).await.unwrap();
+        assert_eq!(
+            sync_resp.status(),
+            StatusCode::OK,
+            "Typed SyncMessagePayload must preserve wire-envelope fallback on /api/v1/messages/sync"
+        );
+
+        let ack_sync_body = serde_json::to_vec(&json!({
+            "user": bob_id,
+            "messageId": msg_id,
+            "ack_token": ack_token
+        }))
+        .unwrap();
+        let ack_sync_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/messages/ack_sync")
+            .header("content-type", "application/json")
+            .body(Body::from(ack_sync_body))
+            .unwrap();
+        let ack_sync_resp = app_prod_cap.clone().oneshot(ack_sync_req).await.unwrap();
+        assert_eq!(
+            ack_sync_resp.status(),
+            StatusCode::OK,
+            "Typed AckSyncPayload must preserve preimage-verified fallback on /api/v1/messages/ack_sync"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

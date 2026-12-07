@@ -97,7 +97,7 @@ export TOR_HOSTNAME_FILE="${TOR_HOSTNAME_FILE:-$DATA_DIR/hidden_service/hostname
 export TOR_SOCKS_PROXY="${TOR_SOCKS_PROXY:-socks5h://127.0.0.1:${TOR_SOCKS_PORT}}"
 
 echo "===================================================================="
-echo "🦀 ONIONTALK ZERO-TRUST FEDERATED RELAY NODE (Rust Native v1.8.1)"
+echo "🦀 ONIONTALK ZERO-TRUST FEDERATED RELAY NODE (Rust Native v1.8.4)"
 echo "--------------------------------------------------------------------"
 echo "🌐 Hidden Service (.onion): ${ONION_ADDR}"
 echo "🔌 Local Health / API Port: ${PORT}"
